@@ -14,6 +14,8 @@
     "ZOHO_REFRESH_TOKEN": "",
     "ZOHO_ACCOUNTS_URL": "https://accounts.zoho.in",
     "ZOHO_API_BASE": "https://www.zohoapis.in/crm/v8",
-    "C360_ALLOWED_ORIGINS": "https://*.zoho.in,https://*.zohoplatform.com"
+    "C360_ALLOWED_ORIGINS": "https://*.zoho.in,https://*.zohoplatform.com,https://*.zappsusercontent.in",
+    "C360_SESSION_SECRET": "",
+    "C360_ADMIN_PROFILES": "Administrator"
   }
 }

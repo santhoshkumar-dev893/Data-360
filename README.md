@@ -8,6 +8,7 @@ Customer 360 built from that pack. No domain-specific code exists anywhere.
 
 ```
 Zoho CRM org (tenant = org ID)
+  ├─ c360_session (Deluge) signs a 5-minute token: org, user, profile, record   (every call below sends it)
   ├─ setup.html (admin)   POST /api/v1/tenants/{org}/setup/scan     -> proposed DomainPack + reasons
   │                       POST /api/v1/tenants/{org}/setup/approve  -> pack goes live
   └─ widget.html (users)  GET  /api/v1/tenants/{org}/ui-config      -> labels + panels from the pack
@@ -18,14 +19,31 @@ Spring Boot engine on Catalyst AppSail (backend)
   pack/    PackStore (in memory now; Catalyst NoSQL next)
   engine/  Customer360Engine follows the APPROVED pack, masks on the server
   zoho/    CrmClient (records + metadata), server-side OAuth
+  security/ SessionAuthFilter: tenant, admin and record checks from the verified token
 ```
+
+**First time? Follow [docs/phase-0-setup.md](docs/phase-0-setup.md)** for the full CRM + Catalyst setup.
+
+## Signed sessions
+Every `/api` call needs `Authorization: Bearer <token>`. The token is minted inside CRM by the
+`c360_session` Deluge function ([crm/functions/c360_session.dg](crm/functions/c360_session.dg)) and signed
+with HMAC-SHA256 using a secret shared by the CRM org variable `c360_session_secret` and the backend's
+`C360_SESSION_SECRET`. The backend refuses a call when:
+
+| Status | Code | Why |
+|---|---|---|
+| 401 | MISSING, MALFORMED, BAD_SIGNATURE, EXPIRED, TTL_TOO_LONG | no token, or not one the CRM signed recently |
+| 403 | WRONG_TENANT | the `{org}` in the path is not the token's org |
+| 403 | NOT_ADMIN | `/setup/**` called by a profile not in `C360_ADMIN_PROFILES` |
+| 403 | WRONG_RECORD | `/customers/{id}/360` for a record the token was not issued for |
+| 503 | NOT_CONFIGURED | the backend has no `C360_SESSION_SECRET` |
 
 ## Backend
 Needs Java 21 and Maven.
 
 ```
 cd backend
-mvn test            # 8 tests, no Zoho access needed
+mvn test            # no Zoho access needed
 mvn package         # target/customer-360-api.jar
 ```
 
@@ -39,12 +57,13 @@ Environment variables. On Catalyst they go in `app-config.json` (see below), bec
 | ZOHO_ACCOUNTS_URL | https://accounts.zoho.in (default) |
 | ZOHO_API_BASE | https://www.zohoapis.in/crm/v8 (default) |
 | C360_ALLOWED_ORIGINS | origins the widget is served from (CORS) |
+| C360_SESSION_SECRET | same value as the CRM org variable `c360_session_secret` (`openssl rand -base64 32`) |
+| C360_ADMIN_PROFILES | CRM profiles allowed to run setup (default `Administrator`) |
 
-Run locally: `ZOHO_CLIENT_ID=... ZOHO_CLIENT_SECRET=... ZOHO_REFRESH_TOKEN=... java -jar target/customer-360-api.jar`
-then, with your org ID as `ORG`:
-`curl -X POST localhost:8080/api/v1/tenants/ORG/setup/scan` (read the proposal and its reasons),
-`curl -X POST localhost:8080/api/v1/tenants/ORG/setup/approve`,
-`curl localhost:8080/api/v1/tenants/ORG/customers/<contactId>/360`.
+Run locally: put the variables in `backend/.env` and run `./run-local.sh`. Then, with your org ID as `ORG`,
+`./scan.sh ORG <contactId>` scans, approves and fetches one contact's 360. It mints local tokens with
+`./dev-token.sh ORG [profile] [recordId]`, which you can also use with curl:
+`curl -H "Authorization: Bearer $(./dev-token.sh ORG)" localhost:8080/api/v1/tenants/ORG/setup/pack`.
 
 ### Getting the refresh token (once)
 1. api-console.zoho.in -> Add Client -> Self Client.
@@ -78,7 +97,8 @@ vocabulary to `DomainDetector.VOCAB` and its wording to `Layouts.WORDS`.
 ## Still to do
 - Store packs in Catalyst NoSQL instead of memory (they are lost on restart today).
 - Per-tenant OAuth: each installing org gets its own token (today one org's token from app-config.json).
-- Verify the tenant from a signed token, and allow setup endpoints for CRM admins only.
+- Read CRM data with the user's own permissions instead of one org-level token (HLD decision D3).
+- One session secret per org instead of one shared secret.
 - Admin editing of the proposal (the approve endpoint already accepts an edited pack).
 - Optional AI step for orgs where the rules are unsure, sending only fields Zoho's AI governance allows.
 - Package as a Zoho Marketplace extension (Zoho Developer Console / Sigma).

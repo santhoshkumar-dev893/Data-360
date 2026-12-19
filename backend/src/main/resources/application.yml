@@ -10,9 +10,18 @@ zoho:
   refresh-token: ${ZOHO_REFRESH_TOKEN:}
 
 c360:
-  allowed-origins: ${C360_ALLOWED_ORIGINS:https://*.zoho.in,https://*.zohoplatform.com,http://127.0.0.1:5000}
+  # Widget origins allowed by CORS. Confirm the real origin of your widget in the browser's
+  # Network tab (request header "Origin") and add it here if it is not covered.
+  allowed-origins: ${C360_ALLOWED_ORIGINS:https://*.zoho.in,https://*.zohoplatform.com,https://*.zappsusercontent.in,http://127.0.0.1:5000}
   default-domain: ${C360_DEFAULT_DOMAIN:banking}
   timeout-seconds: 3
+  session:
+    # Must equal the CRM org variable c360_session_secret. Empty = every /api call is refused (503).
+    secret: ${C360_SESSION_SECRET:}
+    # CRM profiles allowed to run setup (scan, approve)
+    admin-profiles: ${C360_ADMIN_PROFILES:Administrator}
+    # Tokens living longer than this are refused, even with a valid signature
+    max-ttl-seconds: ${C360_SESSION_MAX_TTL_SECONDS:600}
 
 management:
   endpoints.web.exposure.include: health

@@ -43,9 +43,12 @@
       const base = `${apiBase}/api/v1/tenants/${encodeURIComponent(tenant)}`;
       this.innerHTML = `<p class="loading">Loading…</p>`;
       try {
+        // The host page sets getSession(); it returns the signed token for this org, user and record.
+        const session = typeof this.getSession === "function" ? await this.getSession() : null;
+        const headers = session ? { Authorization: `Bearer ${session.token}` } : {};
         const [config, data] = await Promise.all([
-          fetchJson(`${base}/ui-config`),
-          fetchJson(`${base}/customers/${encodeURIComponent(customerId)}/360`),
+          fetchJson(`${base}/ui-config`, headers),
+          fetchJson(`${base}/customers/${encodeURIComponent(customerId)}/360`, headers),
         ]);
         this.innerHTML = "";
         for (const panel of config.panels) {
@@ -55,14 +58,21 @@
       } catch (err) {
         this.innerHTML = err.status === 409
           ? `<p class="empty">Customer 360 isn't set up for this CRM yet. An admin can set it up from the Customer 360 settings page.</p>`
-          : `<p class="error">Couldn't load the customer view. ${esc(err.message)}</p>`;
+          : err.status === 401 || err.status === 403
+            ? `<p class="error">Customer 360 couldn't confirm your session (${esc(err.code || err.status)}). Reload the page; if it keeps happening, ask your admin.</p>`
+            : `<p class="error">Couldn't load the customer view. ${esc(err.message)}</p>`;
       }
     }
   }
 
-  async function fetchJson(url) {
-    const r = await fetch(url, { headers: { Accept: "application/json" } });
-    if (!r.ok) { const e = new Error(`${r.status} ${r.statusText}`); e.status = r.status; throw e; }
+  async function fetchJson(url, headers) {
+    const r = await fetch(url, { headers: Object.assign({ Accept: "application/json" }, headers || {}) });
+    if (!r.ok) {
+      const e = new Error(`${r.status} ${r.statusText}`);
+      e.status = r.status;
+      try { e.code = (await r.json()).code; } catch (_) { /* body was not JSON */ }
+      throw e;
+    }
     return r.json();
   }
 

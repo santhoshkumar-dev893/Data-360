@@ -5,19 +5,29 @@
   <title>Customer 360</title>
   <link rel="stylesheet" href="customer-360.css">
   <script src="https://live.zwidgets.com/js-sdk/1.2/ZohoEmbededAppSDK.min.js"></script>
+  <script src="c360-session.js"></script>
   <script src="customer-360.js"></script>
 </head>
 <body>
   <!-- Replace with your AppSail URL after the first deploy -->
   <customer-360 id="c360" api-base="https://YOUR-APPSAIL-URL"></customer-360>
   <script>
-    // The only Zoho-specific code: which org (tenant) and which Contact is open.
+    // The only Zoho-specific code: which record is open, and a signed session from the c360_session CRM function.
+    // The tenant comes from that session, so the backend can check it against the verified token.
     ZOHO.embeddedApp.on("PageLoad", async function (ctx) {
       var el = document.getElementById("c360");
-      var org = await ZOHO.CRM.CONFIG.getOrgInfo();
-      var info = org && org.org && org.org[0];
-      el.setAttribute("tenant", info && (info.zgid || info.id));
-      el.setAttribute("customer-id", Array.isArray(ctx.EntityId) ? ctx.EntityId[0] : ctx.EntityId);
+      var recordId = Array.isArray(ctx.EntityId) ? ctx.EntityId[0] : ctx.EntityId;
+      el.getSession = function () { return C360Session.get(recordId); };
+      try {
+        var session = await C360Session.get(recordId);
+        el.setAttribute("tenant", session.tenant);
+        el.setAttribute("customer-id", recordId);
+      } catch (e) {
+        var p = document.createElement("p");
+        p.className = "error";
+        p.textContent = "Customer 360 couldn't start a session. " + e.message;
+        el.replaceChildren(p);
+      }
     });
     ZOHO.embeddedApp.init();
   </script>

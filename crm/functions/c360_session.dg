@@ -1,0 +1,88 @@
+/*
+ * Customer 360 session token (Phase 0)
+ * ------------------------------------
+ * Standalone function. Function name: c360_session. Argument: record_id (String).
+ * Called by the widget: ZOHO.CRM.FUNCTIONS.execute("c360_session", {arguments: JSON.stringify({record_id: ...})})
+ *
+ * It runs inside CRM, so the logged-in user (zoho.loginuser) is vouched for by Zoho, not by the browser.
+ * It returns a short-lived token the backend verifies on every call:
+ *     token = base64(payload JSON) + "." + HMAC-SHA256(c360_session_secret, base64 payload)
+ *
+ * Needs (see docs/phase-0-setup.md):
+ *   - Org variable  c360_session_secret  (same value as C360_SESSION_SECRET on AppSail)
+ *   - Connection    c360_crm             (Zoho OAuth, scopes ZohoCRM.org.READ, ZohoCRM.users.READ)
+ *
+ * Returns a JSON string: {"ok":true,"tenant":"...","token":"...","exp_ms":...,"user":{...}}
+ *                    or {"ok":false,"error":"..."}
+ */
+string standalone.c360_session(String record_id)
+{
+	secret = zoho.crm.getOrgVariable("c360_session_secret");
+	if(isNull(secret) || secret.trim() == "")
+	{
+		return {"ok":false,"error":"Org variable c360_session_secret is not set"}.toString();
+	}
+	apiBase = "https://www.zohoapis.in/crm/v8";
+	// Tenant ID: the org's zgid (falls back to the org id), the same value the old widget used
+	orgResp = invokeurl
+	[
+		url :apiBase + "/org"
+		type :GET
+		connection:"c360_crm"
+	];
+	orgList = orgResp.get("org");
+	if(isNull(orgList) || orgList.size() == 0)
+	{
+		return {"ok":false,"error":"Could not read org details; check the c360_crm connection"}.toString();
+	}
+	org = orgList.get(0);
+	tenant = ifnull(org.get("zgid"),org.get("id")).toString();
+	// Logged-in user, looked up by email to get id, profile and role.
+	// Phase 0 limit: reads the first 200 active users; page through for larger orgs.
+	email = zoho.loginuser;
+	usersResp = invokeurl
+	[
+		url :apiBase + "/users?type=ActiveUsers&per_page=200"
+		type :GET
+		connection:"c360_crm"
+	];
+	me = null;
+	users = usersResp.get("users");
+	if(!isNull(users))
+	{
+		for each  u in users
+		{
+			if(u.get("email").equalsIgnoreCase(email))
+			{
+				me = u;
+			}
+		}
+	}
+	if(me == null)
+	{
+		return {"ok":false,"error":"Logged-in user was not found among active users"}.toString();
+	}
+	payload = Map();
+	payload.put("org",tenant);
+	payload.put("uid",me.get("id").toString());
+	payload.put("email",email);
+	payload.put("profile",me.get("profile").get("name"));
+	payload.put("role",me.get("role").get("name"));
+	payload.put("rid",ifnull(record_id,""));
+	// 5 minutes; the backend refuses anything longer than 10
+	expMs = zoho.currenttime.toLong() + 300000;
+	payload.put("exp_ms",expMs);
+	payloadB64 = zoho.encryption.base64Encode(payload.toString());
+	signature = zoho.encryption.hmacsha256(secret,payloadB64,"base64");
+	result = Map();
+	result.put("ok",true);
+	result.put("tenant",tenant);
+	result.put("token",payloadB64 + "." + signature);
+	result.put("exp_ms",expMs);
+	user = Map();
+	user.put("email",email);
+	user.put("profile",me.get("profile").get("name"));
+	user.put("role",me.get("role").get("name"));
+	result.put("user",user);
+	return result.toString();
+}
