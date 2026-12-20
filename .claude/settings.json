@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./backend/.env)",
+      "Read(./backend/app-config.json)",
+      "Edit(./backend/.env)",
+      "Edit(./backend/app-config.json)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/require-green-tests.sh\"",
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  }
+}

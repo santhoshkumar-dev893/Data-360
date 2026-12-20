@@ -82,3 +82,10 @@ vocabulary to `DomainDetector.VOCAB` and its wording to `Layouts.WORDS`.
 - Admin editing of the proposal (the approve endpoint already accepts an edited pack).
 - Optional AI step for orgs where the rules are unsure, sending only fields Zoho's AI governance allows.
 - Package as a Zoho Marketplace extension (Zoho Developer Console / Sigma).
+
+## Building with Claude Code agents
+This repo ships a Claude Code setup in `.claude/` and `CLAUDE.md`. Open the repo in Claude Code and ask,
+for example: *"Use deliver-feature to build HLD Phase 1: canonical roles and the banking pack."*
+Claude then runs the role agents in order (story-writer → planner → backend-dev / widget-dev →
+test-writer → security-reviewer) and stops for your approval after the stories, after the plan and
+before merge. A Stop hook refuses to finish while backend tests fail.
