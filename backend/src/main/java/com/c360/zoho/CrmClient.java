@@ -15,6 +15,15 @@ public interface CrmClient {
     /** Records of a module whose lookup field points at the given record id (used when there is no related list). */
     List<Map<String, Object>> byLookup(String module, String lookupField, String id, String fields, int limit);
 
+    /** Like related, with the paging flag. The default keeps older implementations working: never truncated. */
+    default RowPage relatedPage(String module, String id, String relatedList, String fields) {
+        return new RowPage(related(module, id, relatedList, fields), false);
+    }
+    /** Like byLookup, with the paging flag and an optional newest-first sort field (null for no sort). */
+    default RowPage byLookupPage(String module, String lookupField, String id, String fields, int limit, String orderByDesc) {
+        return new RowPage(byLookup(module, lookupField, id, fields, limit), false);
+    }
+
     // metadata, used by the auto-mapper
     List<Map<String, Object>> modules();
     List<Map<String, Object>> fields(String module);

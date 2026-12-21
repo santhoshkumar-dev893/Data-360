@@ -28,8 +28,6 @@ public class AutoMapper {
             "Solutions", "Vendors", "Price_Books", "Products", "Purchase_Orders");
     /** Standard sales modules: holdings only when the org has nothing more specific. */
     private static final Set<String> SALES = Set.of("Deals", "Invoices", "Quotes", "Sales_Orders", "Purchase_Orders");
-    private static final Set<String> SENSITIVE = Set.of("account number", "account no", "policy number", "policy no",
-            "card number", "pan", "aadhaar", "aadhar", "passport", "ssn", "date of birth", "dob", "mobile", "phone");
 
     private final DomainDetector detector = new DomainDetector();
 
@@ -81,8 +79,7 @@ public class AutoMapper {
         for (var m : schema.modules()) {
             if (!m.apiName().equals(customer.apiName()) && holdings.stream().noneMatch(h -> h.module().equals(m.apiName()))) continue;
             for (var f : m.fields()) {
-                if (f.masked() || "email".equals(f.dataType()) || "phone".equals(f.dataType())
-                        || SENSITIVE.stream().anyMatch(s -> f.words().matches(".*\\b" + s + "\\b.*"))) {
+                if (SensitiveFields.alwaysMasked(f)) {
                     masked.add(m.apiName() + "." + f.apiName());
                 }
             }

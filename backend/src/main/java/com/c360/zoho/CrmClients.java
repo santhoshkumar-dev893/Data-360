@@ -16,7 +16,7 @@ public class CrmClients {
     private final ZohoTokenService serverToken;
 
     public CrmClients(ZohoProperties props, RestClient.Builder builder, ZohoTokenService serverToken) {
-        this.http = builder.baseUrl(props.apiBase()).build();
+        this.http = ZohoHttp.client(builder, props.apiBase(), props.connectTimeoutMs(), props.readTimeoutMs());
         this.serverToken = serverToken;
     }
 

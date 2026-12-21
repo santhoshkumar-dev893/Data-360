@@ -4,7 +4,7 @@ import java.util.Optional;
 
 /** Per-tenant storage for domain packs. Next step: back it with Catalyst NoSQL. */
 public interface PackStore {
-    /** The live (approved) pack. */
+    /** The live (approved) pack: the pack of the ACTIVE version. */
     Optional<DomainPack> find(String tenantId);
     void save(DomainPack pack);
 
@@ -12,4 +12,7 @@ public interface PackStore {
     Optional<DomainPack> findProposal(String tenantId);
     void saveProposal(DomainPack pack);
     void clearProposal(String tenantId);
+
+    /** The versioned configuration behind this store: draft, versions, HEAD and audit. */
+    ConfigStore config();
 }

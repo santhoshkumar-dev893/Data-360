@@ -12,3 +12,12 @@ td:nth-child(2) { font-variant-numeric: tabular-nums; }
 .timeline time { display: block; color: #7b8794; font-size: 12px; }
 .chip { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 10px; background: #e8eefc; color: #2f4ea8; margin-right: 6px; }
 .empty, .loading { color: #7b8794; } .error { color: #b42318; }
+.c360-badge { font-size: 11px; text-transform: none; letter-spacing: 0; padding: 1px 6px; border-radius: 10px; background: #fff4e5; color: #8a4b08; }
+.c360-note { margin: 8px 0 0; color: #52606d; } .c360-note.error { color: #b42318; }
+.c360-retry, .c360-btn { font: inherit; padding: 4px 10px; border: 1px solid #c4cad1; border-radius: 6px; background: #fff; cursor: pointer; }
+.c360-btn.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+.c360-btn:disabled { opacity: .55; cursor: default; }
+.c360-grid { width: 100%; }
+.c360-grid select, .c360-grid input[type=text], .c360-form input[type=text], .c360-form select { font: inherit; padding: 3px 6px; max-width: 100%; }
+.c360-err { color: #b42318; } .c360-warn { color: #8a4b08; }
+.c360-locked { color: #7b8794; }

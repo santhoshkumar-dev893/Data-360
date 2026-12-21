@@ -1,0 +1,118 @@
+package com.c360;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.c360.config.ZohoProperties;
+import com.c360.security.ApiAccessException;
+import com.c360.security.Caller;
+import com.c360.security.CallerVerifier;
+import com.c360.setup.SetupService;
+import com.c360.zoho.CrmClient;
+import com.c360.zoho.CrmClients;
+import com.c360.zoho.ZohoTokenService;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.util.Map;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.web.client.RestClient;
+import tools.jackson.databind.json.JsonMapper;
+
+/** POST /setup/draft/preview: an admin sees the draft rendered for one real customer before publishing it. */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+class PreviewApiTest {
+    @LocalServerPort int port;
+    @Autowired SetupService setup;
+    private final JsonMapper json = JsonMapper.builder().build();
+
+    @TestConfiguration
+    static class Stubs {
+        @Bean @Primary
+        CallerVerifier previewVerifier() {
+            return token -> switch (token) {
+                case "admin-prev" -> new Caller("orgprev", "u1", true, token);
+                case "user-prev" -> new Caller("orgprev", "u2", false, token);
+                case "admin-prevempty" -> new Caller("orgprevempty", "u3", true, token);
+                default -> throw ApiAccessException.unauthorized("Your Zoho sign-in could not be verified.");
+            };
+        }
+
+        /** Reads come from an in-memory CRM instead of Zoho. */
+        @Bean @Primary
+        CrmClients fakeCrmClients(ZohoProperties props, RestClient.Builder builder, ZohoTokenService tokens) {
+            var crm = SetupConfigTest.bank();
+            crm.records.put("Contacts/101", Map.of("Full_Name", "Asha Rao", "Email", "asha@example.com", "Phone", "9876543210"));
+            return new CrmClients(props, builder, tokens) {
+                @Override public CrmClient forCaller(Caller caller) { return crm; }
+            };
+        }
+    }
+
+    private static boolean scanned;
+
+    /** One scan per org per cooldown, and the Spring context is shared by the tests, so scan only once. */
+    private synchronized void draft() {
+        if (!scanned) { setup.scan("orgprev", SetupConfigTest.bank()); scanned = true; }
+    }
+
+    private HttpResponse<String> post(String path, String token, String body) throws Exception {
+        var b = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1/tenants" + path))
+                .POST(HttpRequest.BodyPublishers.ofString(body)).header("Content-Type", "application/json");
+        if (token != null) b.header("Authorization", "Zoho-oauthtoken " + token);
+        return HttpClient.newHttpClient().send(b.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void previewIsAdminOnlyAndOrgChecked() throws Exception {
+        var body = "{\"customerId\":\"101\"}";
+        assertThat(post("/orgprev/setup/draft/preview", null, body).statusCode()).isEqualTo(401);
+        assertThat(post("/orgprev/setup/draft/preview", "user-prev", body).statusCode()).isEqualTo(403);
+        assertThat(post("/someoneelse/setup/draft/preview", "admin-prev", body).statusCode()).isEqualTo(403);
+    }
+
+    @Test
+    void previewWithoutADraftIsAConflict() throws Exception {
+        assertThat(post("/orgprevempty/setup/draft/preview", "admin-prevempty", "{\"customerId\":\"101\"}").statusCode()).isEqualTo(409);
+    }
+
+    @Test
+    void previewRejectsABadCustomerId() throws Exception {
+        draft();
+        for (var bad : new String[] {"{}", "{\"customerId\":\"abc\"}", "{\"customerId\":\"1 or 1=1\"}"}) {
+            assertThat(post("/orgprev/setup/draft/preview", "admin-prev", bad).statusCode()).as(bad).isEqualTo(400);
+        }
+    }
+
+    @Test
+    void previewRendersTheUnpublishedDraftForOneCustomer() throws Exception {
+        draft();
+        var r = post("/orgprev/setup/draft/preview", "admin-prev", "{\"customerId\":\"101\"}");
+        assertThat(r.statusCode()).as(r.body()).isEqualTo(200);
+        var tree = json.readTree(r.body());
+        assertThat(tree.get("domain").asText()).isEqualTo("banking");
+        assertThat(tree.get("profile").get("displayName").asText()).isEqualTo("Asha Rao");
+        assertThat(tree.has("sources")).isTrue();
+        // Nothing was published by previewing.
+        assertThat(post("/orgprev/setup/draft/validate", "admin-prev", "{}").statusCode()).isEqualTo(200);
+        assertThat(setup.liveVersion("orgprev")).isNull();
+    }
+
+    @Test
+    void removingAFloorMaskDoesNotUnmaskThePreview() throws Exception {
+        draft();
+        var rev = setup.draftView("orgprev").revision();
+        var patched = post("/orgprev/setup/draft/overrides", "admin-prev",
+                "{\"revision\":" + rev + ",\"ops\":[{\"op\":\"REMOVE_MASK\",\"field\":\"Contacts.Email\"}]}");
+        assertThat(patched.statusCode()).as(patched.body()).isEqualTo(200);
+        var r = post("/orgprev/setup/draft/preview", "admin-prev", "{\"customerId\":\"101\"}");
+        assertThat(r.statusCode()).as(r.body()).isEqualTo(200);
+        assertThat(json.readTree(r.body()).get("profile").get("email").asText()).isEqualTo("a***@example.com");
+    }
+}

@@ -8,12 +8,18 @@ zoho:
   client-id: ${ZOHO_CLIENT_ID:}
   client-secret: ${ZOHO_CLIENT_SECRET:}
   refresh-token: ${ZOHO_REFRESH_TOKEN:}
+  # Fail fast instead of hanging a request on a slow Zoho
+  connect-timeout-ms: 2000
+  read-timeout-ms: 5000
 
 c360:
   # Origins the widget is served from. Local preview adds http://127.0.0.1:5000 through backend/.env, never here.
   allowed-origins: ${C360_ALLOWED_ORIGINS:https://*.zoho.in,https://*.zohoplatform.com}
   default-domain: ${C360_DEFAULT_DOMAIN:generic}
   timeout-seconds: 3
+  # At most this many Zoho calls at once per tenant, and one overall deadline for building a 360
+  max-concurrent-calls: 5
+  deadline-ms: 2800
   # Local development only (see DevAccess). Never set these on Catalyst.
   dev-mode: ${C360_DEV_MODE:false}
   dev-org: ${C360_DEV_ORG:}

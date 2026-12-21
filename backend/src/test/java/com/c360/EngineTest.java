@@ -9,12 +9,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.c360.config.C360Properties;
 import com.c360.engine.Customer360Engine;
 import com.c360.engine.SetupRequiredException;
+import com.c360.pack.DomainPack;
 import com.c360.pack.InMemoryPackStore;
 import com.c360.setup.AutoMapper;
 import com.c360.setup.SchemaScanner;
 import com.c360.setup.SetupService;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class EngineTest {
@@ -60,6 +62,8 @@ class EngineTest {
             assertThat(h.status()).isEqualTo("In force");
         });
         assertThat(c360.timeline()).extracting("channel").containsExactly("CASE", "CALL");
+        assertThat(c360.sources()).extracting("state").containsOnly(com.c360.model.SourceState.OK);
+        assertThat(c360.sources()).extracting("panel").contains("holdings", "timeline");
     }
 
     @Test
@@ -115,5 +119,47 @@ class EngineTest {
             assertThat(h.status()).isEqualTo("Active");
         });
         assertThat(c360.timeline()).extracting("channel").containsExactly("MEETING");
+    }
+
+    /** F5: the holding id and the timeline time go through the same masking as every other value. */
+    @Test
+    void maskedHoldingIdAndTimelineTimeAreMaskedAtEmit() {
+        var crm = new FakeCrm()
+                .module("Contacts", "Contacts", f("Full_Name", "Contact Name", "text"), f("Email", "Email", "email"))
+                .module("Loans", "Loans", f("Name", "Loan Name", "text"), lookup("Borrower", "Borrower", "Contacts"),
+                        f("Outstanding_Amount", "Outstanding Amount", "currency"))
+                .module("Events", "Meetings", f("Event_Title", "Title", "text"), f("Start_DateTime", "From", "datetime"),
+                        lookup("Who_Id", "Contact Name", "Contacts"));
+        crm.records.put("Contacts/C7", Map.of("Full_Name", "Arjun Mehta"));
+        crm.related.put("Loans?Borrower=C7", List.of(Map.of("id", "1234567890123", "Name", "Home Loan", "Outstanding_Amount", 100)));
+        crm.related.put("Events?Who_Id=C7", List.of(Map.of("Event_Title", "Branch visit", "Start_DateTime", "2026-12-02T11:00:00+05:30")));
+        var store = new InMemoryPackStore();
+        var proposal = new SetupService(new SchemaScanner(), new AutoMapper(), store, PROPS).scan("bank1", crm);
+        var masks = new java.util.TreeSet<>(proposal.maskedFields());
+        masks.add("Loans.id");
+        masks.add("Events.Start_DateTime");
+        var pack = new DomainPack(proposal.tenantId(), proposal.domain(), proposal.confidence(), proposal.status(), proposal.customer(),
+                proposal.holdings(), proposal.timeline(), masks, proposal.layout(), proposal.evidence());
+        var c360 = new Customer360Engine(store, PROPS).build(pack, "C7", crm);
+        assertThat(c360.holdings()).singleElement().satisfies(h -> assertThat(h.id()).isEqualTo("****0123"));
+        assertThat(c360.timeline()).singleElement().satisfies(t -> assertThat(t.at()).isEqualTo("****5:30"));
+    }
+
+    /** F6: a legacy approve body with null lists and a null layout still gives a working 360. */
+    @Test
+    void approveWithNullListsAndLayoutStillGivesAWorking360() {
+        var crm = insuranceOrg();
+        var store = new InMemoryPackStore();
+        var setup = new SetupService(new SchemaScanner(), new AutoMapper(), store, PROPS);
+        var engine = new Customer360Engine(store, PROPS);
+        var proposal = setup.scan("org9", crm);
+        var bare = new DomainPack("org9", proposal.domain(), proposal.confidence(), DomainPack.Status.PROPOSED, proposal.customer(),
+                null, null, Set.of(), null, null);
+        setup.approve("org9", bare);
+        var c360 = engine.build("org9", "C1", crm);
+        assertThat(c360.profile().displayName()).isEqualTo("Asha Rao");
+        assertThat(c360.holdings()).isEmpty();
+        assertThat(c360.timeline()).isEmpty();
+        assertThat(engine.approvedPack("org9").layout()).containsKey("panels");
     }
 }

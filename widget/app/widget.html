@@ -31,8 +31,13 @@
       el.request = function (url) { return viaConnection(url, "GET"); };
       var org = await ZOHO.CRM.CONFIG.getOrgInfo();
       var info = org && org.org && org.org[0];
-      el.setAttribute("tenant", info && info.id);   // must match the org id Zoho returns to the engine
-      el.setAttribute("customer-id", Array.isArray(ctx.EntityId) ? ctx.EntityId[0] : ctx.EntityId);
+      var customerId = Array.isArray(ctx.EntityId) ? ctx.EntityId[0] : ctx.EntityId;
+      if (!info || !info.id || !customerId) {   // never send the text "undefined" as the tenant or the record id
+        el.innerHTML = '<p class="error" role="alert">Couldn\'t read the CRM org or the open record from Zoho.</p>';
+        return;
+      }
+      el.setAttribute("tenant", String(info.id));   // must match the org id Zoho returns to the engine
+      el.setAttribute("customer-id", String(customerId));
     });
     ZOHO.embeddedApp.init();
   </script>

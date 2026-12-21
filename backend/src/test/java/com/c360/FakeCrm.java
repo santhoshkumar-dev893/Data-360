@@ -1,6 +1,7 @@
 package com.c360;
 
 import com.c360.zoho.CrmClient;
+import com.c360.zoho.RowPage;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -39,6 +40,38 @@ class FakeCrm implements CrmClient {
     static Map<String, Object> lookup(String api, String label, String module) {
         return Map.of("api_name", api, "field_label", label, "data_type", "lookup",
                 "lookup", Map.of("module", Map.of("api_name", module)));
+    }
+
+    // runtime behaviour, keyed like related / byLookup entries
+    final Map<String, RuntimeException> failing = new HashMap<>();
+    final Map<String, Long> delays = new HashMap<>();
+    final java.util.Set<String> truncated = new java.util.HashSet<>();
+    final List<String> orderBys = new java.util.concurrent.CopyOnWriteArrayList<>();
+    final java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger maxInFlight = new java.util.concurrent.atomic.AtomicInteger();
+
+    private RowPage serve(String key) {
+        int now = inFlight.incrementAndGet();
+        maxInFlight.accumulateAndGet(now, Math::max);
+        try {
+            var delay = delays.get(key);
+            if (delay != null) {
+                try { Thread.sleep(delay); } catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new IllegalStateException(e); }
+            }
+            var failure = failing.get(key);
+            if (failure != null) throw failure;
+            return new RowPage(related.getOrDefault(key, List.of()), truncated.contains(key));
+        } finally {
+            inFlight.decrementAndGet();
+        }
+    }
+
+    @Override public RowPage relatedPage(String module, String id, String list, String f) {
+        return serve(module + "/" + id + "/" + list);
+    }
+    @Override public RowPage byLookupPage(String module, String field, String id, String f, int limit, String orderByDesc) {
+        orderBys.add(module + ":" + orderByDesc);
+        return serve(module + "?" + field + "=" + id);
     }
 
     @Override public Optional<Map<String, Object>> getRecord(String module, String id, String f) {

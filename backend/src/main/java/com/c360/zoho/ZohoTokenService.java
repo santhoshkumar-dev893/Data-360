@@ -18,7 +18,7 @@ public class ZohoTokenService {
 
     public ZohoTokenService(ZohoProperties props, RestClient.Builder builder) {
         this.props = props;
-        this.http = builder.baseUrl(props.accountsUrl()).build();
+        this.http = ZohoHttp.client(builder, props.accountsUrl(), props.connectTimeoutMs(), props.readTimeoutMs());
     }
 
     public synchronized String current() {

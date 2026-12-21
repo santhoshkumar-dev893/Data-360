@@ -5,53 +5,420 @@
   <title>Customer 360 setup</title>
   <link rel="stylesheet" href="customer-360.css">
   <script src="https://live.zwidgets.com/js-sdk/1.2/ZohoEmbededAppSDK.min.js"></script>
+  <script src="customer-360.js"></script>
 </head>
 <body>
   <section class="c360-panel">
     <h3>Customer 360 setup</h3>
-    <p>Scan reads your CRM's modules and fields (no records) and proposes how Customer 360 should look for your business. Nothing goes live until you approve.</p>
-    <button id="scan">Scan my CRM</button>
-    <button id="approve" disabled>Approve and go live</button>
+    <p>Scan reads your CRM's modules and fields (no records) and proposes how Customer 360 should look for your business. Review and edit the draft, preview it on a real customer, then publish. Nothing goes live until you publish.</p>
+    <button type="button" id="scan" class="c360-btn">Scan my CRM</button>
+    <button type="button" id="reload" class="c360-btn">Reload draft</button>
+    <p id="status" class="c360-note" role="status" aria-live="polite"></p>
   </section>
-  <div id="result"></div>
+  <div id="draft"></div>
+  <section class="c360-panel" id="previewPanel" hidden>
+    <h3>Preview (read-only, from the draft)</h3>
+    <form id="previewForm" class="c360-form">
+      <label for="previewId">Customer record id</label>
+      <input type="text" id="previewId" inputmode="numeric" autocomplete="off">
+      <button type="submit" id="previewBtn" class="c360-btn">Preview</button>
+    </form>
+    <p id="previewMsg" class="c360-note" role="status" aria-live="polite"></p>
+    <customer-360 id="previewEl"></customer-360>
+  </section>
+  <section class="c360-panel"><h3>Versions</h3><div id="versions"><p class="empty">Loading…</p></div></section>
+  <section class="c360-panel"><h3>Audit</h3><div id="audit"><p class="empty">Loading…</p></div></section>
+
   <script>
     var API = "https://YOUR-APPSAIL-URL";   // same value as widget.html
-    var tenant, pack;
+    var CONNECTION = "c360engine";
+    var tenant, draft = null, versions = null;
+    var addForm = { kind: "HOLDING", target: "", label: "", f1: "", f2: "" };
+    var loadSeq = 0;   // loadDraft sequence: only the newest response may render
+    var pending = 0;   // mutations queued or running; editing controls stay disabled while > 0
+    var queue = Promise.resolve();   // every mutation runs through this chain, one at a time
+    var busy = {};   // action name -> true while a call is running (double-click guard)
+    const $ = (id) => document.getElementById(id);
     const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-    function show(p) {
-      pack = p;
-      document.getElementById("approve").disabled = p.status === "APPROVED";
-      document.getElementById("result").innerHTML = `
-        <section class="c360-panel"><h3>Proposal (${esc(p.status)})</h3>
-          <dl><dt>Domain</dt><dd>${esc(p.domain)} (confidence ${Math.round(p.confidence * 100)}%)</dd>
-          <dt>Customer</dt><dd>${esc(p.customer.module)}</dd>
-          <dt>Holdings</dt><dd>${p.holdings.map((h) => esc(h.label) + " (" + esc(h.valueField) + ")").join(", ") || "none found"}</dd>
-          <dt>Timeline</dt><dd>${p.timeline.map((t) => esc(t.module)).join(", ")}</dd>
-          <dt>Masked</dt><dd>${[...p.maskedFields].map(esc).join(", ")}</dd></dl></section>
-        <section class="c360-panel"><h3>Why</h3><ul class="timeline">${p.evidence.map((e) => `<li>${esc(e)}</li>`).join("")}</ul></section>`;
-    }
+    // Field types that make sense for each role. The current value is always listed so the page never hides it.
+    // Kept in step with the engine's validator (currency, number, integer, double, bigint, decimal, long, formula).
+    // Zoho reports raw data_type values (integer, double, bigint) and "textarea" for long text.
+    const VALUE_TYPES = ["currency", "number", "integer", "double", "bigint", "decimal", "long", "formula"];
+    const LONG_TEXT = "textarea";
+    const TYPES = {
+      nameField: ["text", "picklist", "lookup", "formula", "number", LONG_TEXT],
+      valueField: VALUE_TYPES,
+      statusField: ["picklist", "text", "formula"],
+      typeField: ["picklist", "text", "lookup"],
+      refField: ["text", "number", "formula", "lookup", LONG_TEXT],
+      timeField: ["datetime", "date"],
+      summaryField: ["text", "picklist", "lookup", "formula", LONG_TEXT],
+      kindField: ["picklist", "text", LONG_TEXT],
+      displayName: ["text", "formula", "picklist"],
+      organisation: ["text", "lookup", "formula"],
+      segment: ["picklist", "text"],
+      email: ["email", "text"],
+      phone: ["phone", "text"]
+    };
+    const HOLDING_ROLES = [["nameField", "Name"], ["valueField", "Value"], ["statusField", "Status"], ["typeField", "Type"], ["refField", "Reference"]];
+    const TIMELINE_ROLES = [["timeField", "Time"], ["summaryField", "Summary"], ["kindField", "Kind"]];
+    const CUSTOMER_ROLES = [["displayName", "Name"], ["organisation", "Organisation"], ["segment", "Segment"], ["email", "Email"], ["phone", "Phone"]];
 
+    // ---- Zoho connection -------------------------------------------------------------------------------------
     // Through the Zoho connection, so the engine can check that the caller is an administrator of this org.
-    // TO VERIFY on the live CRM: the exact shape of the connection's response (unwrapped below).
-    async function call(path, method) {
-      const res = await ZOHO.CRM.CONNECTION.invoke("c360engine",
-        { url: `${API}/api/v1/tenants/${encodeURIComponent(tenant)}${path}`, method: method || "GET", param_type: 1 });
+    // Every mutation is a POST: PATCH and DELETE are unproven through the connection.
+    // TO VERIFY on the live CRM: the exact shape of the connection's response (unwrapped below) and that a JSON
+    // body is delivered with param_type 2 + parameters.
+    async function call(path, method, payload) {
+      if (!tenant) throw new Error("The CRM org id is not known yet. Reload the page.");
+      const req = { url: `${API}/api/v1/tenants/${encodeURIComponent(tenant)}${path}`, method: method || "GET", param_type: 1 };
+      if (payload !== undefined) { req.param_type = 2; req.parameters = payload; req.headers = { "Content-Type": "application/json" }; }
+      const res = await ZOHO.CRM.CONNECTION.invoke(CONNECTION, req);
       let body = res && res.details ? (res.details.statusMessage !== undefined ? res.details.statusMessage : res.details) : res;
       if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { /* leave as text */ } }
-      if (body && typeof body.status === "number" && body.status >= 400) throw new Error(body.detail || `Request failed: ${body.status}`);
+      if (body && typeof body.status === "number" && body.status >= 400) {
+        const e = new Error(body.detail || `Request failed: ${body.status}`);
+        e.status = body.status; e.problem = body; throw e;
+      }
       return body;
     }
 
-    ZOHO.embeddedApp.on("PageLoad", async function () {
-      const org = await ZOHO.CRM.CONFIG.getOrgInfo();
-      const info = org && org.org && org.org[0];
-      tenant = info && info.id;
-      call("/setup/pack").then(show).catch(() => {});
+    // ---- small helpers ---------------------------------------------------------------------------------------
+    function setStatus(msg, isError) {
+      const el = $("status");
+      el.className = isError ? "c360-note error" : "c360-note";
+      el.textContent = msg || "";
+    }
+    // Shows a ProblemDetail's `detail`. A stale revision (409) tells the admin to reload.
+    function fail(e, what) {
+      if (e && e.status === 409) { setStatus(`${what}: the draft changed since you loaded it. Click "Reload draft", then repeat your change.`, true); return; }
+      setStatus(`${what}: ${e && e.message ? e.message : "unknown error"}`, true);
+    }
+    // Runs fn once at a time per key and disables the matching button while it runs.
+    async function guarded(key, btn, fn) {
+      if (busy[key]) return;
+      busy[key] = true;
+      if (btn) { btn.disabled = true; btn.setAttribute("aria-busy", "true"); }
+      try { await fn(); } finally {
+        busy[key] = false;
+        if (btn && btn.isConnected) { btn.disabled = false; btn.removeAttribute("aria-busy"); }
+      }
+    }
+    const whenText = (t) => (t ? String(t).replace("T", " ").slice(0, 19) : "");
+    const modules = () => (draft && draft.schema && draft.schema.modules) || [];
+    const moduleByApi = (api) => modules().find((m) => m.api === api);
+    function fieldsFor(moduleApi, role, current) {
+      const m = moduleByApi(moduleApi);
+      const ok = TYPES[role] || [];
+      return ((m && m.fields) || []).filter((f) => ok.indexOf(f.type) >= 0 || f.api === current);
+    }
+    const srcId = (h) => `${h.module}|${h.relatedList == null ? "" : h.relatedList}`;
+    function errorsAt(where) {
+      const v = (draft && draft.validation) || {};
+      const out = [];
+      for (const e of v.errors || []) if (e.where === where) out.push(`<div class="c360-err" role="alert">${esc(e.message)}</div>`);
+      for (const w of v.warnings || []) if (w.where === where) out.push(`<div class="c360-warn">${esc(w.message)}</div>`);
+      return out.join("");
+    }
+    function select(attrs, options, current, emptyLabel) {
+      const opts = options.map((o) => `<option value="${esc(o.value)}"${o.value === current ? " selected" : ""}>${esc(o.text)}</option>`).join("");
+      const empty = emptyLabel ? `<option value=""${current ? "" : " selected"}>${esc(emptyLabel)}</option>` : "";
+      return `<select ${attrs}>${empty}${opts}</select>`;
+    }
+    const fieldOptions = (fields) => fields.map((f) => ({ value: f.api, text: `${f.label || f.api} (${f.type})` }));
+
+    // ---- rendering the draft ---------------------------------------------------------------------------------
+    function render() {
+      const el = $("draft");
+      if (!draft) { el.innerHTML = ""; $("previewPanel").hidden = true; return; }
+      const p = draft.pack || {};
+      const sources = draft.sources || [];
+      const holdingBy = {}; (p.holdings || []).forEach((h) => { holdingBy[srcId(h)] = h; });
+      const timelineBy = {}; (p.timeline || []).forEach((t) => { timelineBy[srcId(t)] = t; });
+      const v = draft.validation || {};
+      const cust = (p.customer && p.customer.fields) || {};
+      const custModule = p.customer && p.customer.module;
+      const candidates = (draft.schema && draft.schema.customerCandidates) || [];
+
+      const evidence = (p.evidence || []).map((e) => `<li>${esc(e)}</li>`).join("");
+      let html = `<section class="c360-panel"><h3>Draft revision ${esc(draft.revision)}${draft.liveVersion != null ? ` (live version ${esc(draft.liveVersion)})` : " (nothing published yet)"}</h3>
+        <dl><dt>Domain</dt><dd>${esc(p.domain)} (confidence ${Math.round((Number(p.confidence) || 0) * 100)}%)</dd></dl>
+        <ul class="timeline">${evidence}</ul></section>`;
+
+      // Customer module and field mapping. Switching module clears the mapping on the engine side.
+      html += `<section class="c360-panel"><h3>Customer</h3><div class="c360-form">
+        <label for="custModule">Customer module</label>
+        ${select(`id="custModule" data-act="custmodule"`, candidates.map((c) => ({ value: c.api, text: c.label || c.api })), custModule || "", custModule ? "" : "Choose a module")}
+        ${errorsAt("customer.module")}
+        ${custModule && custModule !== "Contacts" ? `<p class="c360-note">Timeline sources that use Who_Id apply to Contacts only. They may not show for ${esc(custModule)}.</p>` : ""}
+        <table class="c360-grid"><tbody>${CUSTOMER_ROLES.map(([role, title]) => {
+          const cur = cust[role] || "";
+          return `<tr><th scope="row"><label for="cf-${esc(role)}">${esc(title)}</label></th><td>
+            ${select(`id="cf-${esc(role)}" data-act="custfield" data-role="${esc(role)}"`, fieldOptions(fieldsFor(custModule, role, cur)), cur, "Not mapped")}
+            ${errorsAt("customer.fields." + role)}</td></tr>`; }).join("")}</tbody></table></div></section>`;
+
+      // Sources
+      const rows = sources.map((s) => {
+        const isH = s.kind === "HOLDING";
+        const entry = isH ? holdingBy[s.id] : timelineBy[s.id];
+        const roles = isH ? HOLDING_ROLES : TIMELINE_ROLES;
+        const group = isH ? "holdings" : "timeline";
+        const selects = roles.map(([role, title]) => {
+          const cur = (entry && entry[role]) || "";
+          const where = `${group}[${s.id}].${role}`;
+          return `<div><label for="f-${esc(s.id)}-${esc(role)}">${esc(title)}</label>
+            ${select(`id="f-${esc(s.id)}-${esc(role)}" data-act="setfield" data-source="${esc(s.id)}" data-role="${esc(role)}"${s.enabled ? "" : " disabled"}`,
+              fieldOptions(fieldsFor(s.module, role, cur)), cur, "Not mapped")}${errorsAt(where)}</div>`;
+        }).join("");
+        return `<tr><td><input type="checkbox" id="en-${esc(s.id)}" data-act="toggle" data-source="${esc(s.id)}"${s.enabled ? " checked" : ""}>
+            <label for="en-${esc(s.id)}">${s.enabled ? "On" : "Off"}</label></td>
+          <td>${isH ? "Holdings" : "Timeline"}<br><small>${esc(s.module)}</small></td>
+          <td><label for="lb-${esc(s.id)}">Label</label>
+            <input type="text" id="lb-${esc(s.id)}" data-act="label" data-source="${esc(s.id)}" value="${esc(s.label)}"></td>
+          <td>${selects}${errorsAt(`${group}[${s.id}]`)}</td></tr>`;
+      }).join("");
+      html += `<section class="c360-panel"><h3>Sources</h3>
+        ${sources.length ? `<table class="c360-grid"><thead><tr><th>Show</th><th>Panel</th><th>Label</th><th>Fields</th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="empty">No sources found. Add one below.</p>`}
+        ${addModuleHtml(sources)}</section>`;
+
+      // Masks. Entries in the locked floor (when the engine reports one as maskFloor) cannot be removed.
+      const floor = new Set(draft.maskFloor || p.maskFloor || []);
+      const masks = [...(p.maskedFields || [])];
+      const maskRows = masks.map((m) => floor.has(m)
+        ? `<li class="c360-locked">${esc(m)} (locked, always hidden)</li>`
+        : `<li>${esc(m)} <button type="button" class="c360-btn" data-act="rmmask" data-field="${esc(m)}" aria-label="Remove ${esc(m)} from the hidden fields">Remove</button></li>`).join("");
+      const maskOptions = [];
+      for (const m of modules()) for (const f of m.fields || []) { const k = `${m.api}.${f.api}`; if (masks.indexOf(k) < 0) maskOptions.push({ value: k, text: k }); }
+      html += `<section class="c360-panel"><h3>Hidden fields (masked)</h3>
+        <ul class="timeline">${maskRows || `<li class="empty">None</li>`}</ul>
+        <div class="c360-form"><label for="maskAdd">Hide another field</label>
+        ${select(`id="maskAdd"`, maskOptions, "", "Choose a field")}
+        <button type="button" class="c360-btn" data-act="addmask">Hide field</button></div>${errorsAt("maskedFields")}</section>`;
+
+      // Validation summary + actions
+      const errs = (v.errors || []).map((e) => `<li class="c360-err"><code>${esc(e.where)}</code> ${esc(e.message)}</li>`).join("");
+      const warns = (v.warnings || []).map((e) => `<li class="c360-warn"><code>${esc(e.where)}</code> ${esc(e.message)}</li>`).join("");
+      html += `<section class="c360-panel"><h3>Validation</h3>
+        <p class="${v.ok ? "" : "c360-err"}" role="status">${v.ok ? "The draft is valid." : (v.errors && v.errors.length ? "The draft has errors. Fix them before publishing." : "Not validated yet.")}</p>
+        <ul class="timeline">${errs}${warns}</ul>
+        <div class="c360-form"><label for="note">Publish note</label><input type="text" id="note" maxlength="200">
+        <button type="button" class="c360-btn" data-act="validate">Validate</button>
+        <button type="button" class="c360-btn primary" data-act="publish">Publish</button>
+        <button type="button" class="c360-btn" data-act="discard">Discard draft</button></div></section>`;
+
+      el.innerHTML = html;
+      $("previewPanel").hidden = false;
+      if (pending > 0) setEditing(true);
+    }
+
+    // Disables (or restores) the editing controls while a mutation is in flight. Controls that were already
+    // disabled (an Off source, a button held by guarded()) are left alone and not re-enabled by mistake.
+    function setEditing(off) {
+      const root = $("draft");
+      if (off) root.setAttribute("aria-busy", "true"); else root.removeAttribute("aria-busy");
+      for (const c of root.querySelectorAll("select, input, button")) {
+        if (off) { if (!c.disabled) { c.disabled = true; c.dataset.busyOff = "1"; } }
+        else if (c.dataset.busyOff) { c.disabled = false; delete c.dataset.busyOff; }
+      }
+    }
+    // Runs fn after every earlier queued call. The draft revision is read when fn runs, so each edit sends the
+    // revision the previous one produced.
+    function enqueue(fn) {
+      pending++;
+      setEditing(true);
+      const run = queue.then(async () => {
+        try { return await fn(); } finally { pending--; if (pending === 0) setEditing(false); }
+      });
+      queue = run.catch(() => { /* fn reports its own errors */ });
+      return run;
+    }
+
+    function addModuleHtml(sources) {
+      const custModule = draft.pack && draft.pack.customer && draft.pack.customer.module;
+      const have = new Set(sources.filter((s) => s.kind === addForm.kind).map((s) => s.id));
+      const targets = [];
+      for (const rl of (draft.schema && draft.schema.customerRelatedLists) || []) targets.push({ module: rl.module, relatedList: rl.api, text: `${rl.module} (related list ${rl.api})` });
+      for (const m of modules()) for (const f of m.fields || []) {
+        if (f.type === "lookup" && f.lookupTo && f.lookupTo === custModule) targets.push({ module: m.api, relatedList: "lookup:" + f.api, text: `${m.label || m.api} (lookup ${f.api})` });
+      }
+      const free = targets.filter((t) => !have.has(`${t.module}|${t.relatedList}`));
+      const isH = addForm.kind === "HOLDING";
+      const cur = free.find((t) => `${t.module}|${t.relatedList}` === addForm.target);
+      const roles = isH ? [["nameField", "Name field"], ["valueField", "Value field"]] : [["timeField", "Time field"], ["summaryField", "Summary field"]];
+      const fsel = (i, role) => select(`id="add-f${i}" data-act="addform" data-key="f${i}"`, cur ? fieldOptions(fieldsFor(cur.module, role, addForm["f" + i])) : [], addForm["f" + i], "Choose a field");
+      return `<div class="c360-form"><h4>Add a module</h4>
+        <label for="add-kind">Panel</label>
+        ${select(`id="add-kind" data-act="addform" data-key="kind"`, [{ value: "HOLDING", text: "Holdings" }, { value: "TIMELINE", text: "Timeline" }], addForm.kind)}
+        <label for="add-target">Module</label>
+        ${select(`id="add-target" data-act="addform" data-key="target"`, free.map((t) => ({ value: `${t.module}|${t.relatedList}`, text: t.text })), addForm.target, "Choose a module")}
+        <label for="add-label">${isH ? "Label" : "Channel"}</label>
+        <input type="text" id="add-label" data-act="addform" data-key="label" value="${esc(addForm.label)}">
+        <label for="add-f1">${esc(roles[0][1])}</label>${fsel(1, roles[0][0])}
+        <label for="add-f2">${esc(roles[1][1])}</label>${fsel(2, roles[1][0])}
+        <button type="button" class="c360-btn" data-act="addmodule">Add module</button></div>`;
+    }
+
+    // ---- loading ---------------------------------------------------------------------------------------------
+    async function loadDraft(quiet) {
+      const seq = ++loadSeq;
+      try {
+        const d = await call("/setup/draft");
+        if (seq !== loadSeq) return;   // a newer load or a saved change superseded this response
+        if (!d || typeof d !== "object") throw new Error("Unexpected response from the engine");
+        draft = d;
+        if (!quiet) setStatus("Draft loaded.");
+      } catch (e) {
+        if (seq !== loadSeq) return;
+        draft = null;
+        if (e.status === 409) setStatus("There is no draft yet. Click \"Scan my CRM\" to create one.");
+        else fail(e, "Couldn't load the draft");
+      }
+      render();
+    }
+    async function loadVersions() {
+      try {
+        versions = await call("/setup/versions");
+        const list = Array.isArray(versions) ? versions : [];
+        $("versions").innerHTML = list.length ? `<table class="c360-grid"><thead><tr><th>Version</th><th>Published</th><th>By</th><th>Domain</th><th>Note</th><th></th></tr></thead><tbody>${
+          list.map((r) => `<tr><td>${esc(r.version)}${r.active ? " (active)" : ""}</td><td>${esc(whenText(r.publishedAt))}</td><td>${esc(r.publishedBy)}</td><td>${esc(r.domain)}</td><td>${esc(r.note)}</td>
+            <td>${r.active ? "" : `<button type="button" class="c360-btn" data-act="activate" data-version="${esc(r.version)}" aria-label="Activate version ${esc(r.version)} (roll back to it)">Activate</button>`}</td></tr>`).join("")}</tbody></table>`
+          : `<p class="empty">Nothing has been published yet.</p>`;
+      } catch (e) { $("versions").innerHTML = `<p class="error" role="alert">Couldn't load versions: ${esc(e.message)}</p>`; }
+    }
+    async function loadAudit() {
+      try {
+        const list = await call("/setup/audit?limit=50");
+        $("audit").innerHTML = Array.isArray(list) && list.length ? `<ul class="timeline">${list.map((a) =>
+          `<li><span class="chip">${esc(a.action)}</span> ${esc(a.detail)}<time>${esc(whenText(a.at))} · ${esc(a.actor)}</time></li>`).join("")}</ul>` : `<p class="empty">No changes recorded yet.</p>`;
+      } catch (e) { $("audit").innerHTML = `<p class="error" role="alert">Couldn't load the audit list: ${esc(e.message)}</p>`; }
+    }
+    const refreshSide = () => Promise.all([loadVersions(), loadAudit()]);
+
+    // ---- actions ---------------------------------------------------------------------------------------------
+    // One POST per edit. The draft revision travels with it; a stale revision comes back as 409.
+    // Serialized: quick successive edits wait for each other, so none is sent with a stale revision.
+    function mutate(ops, okMsg) {
+      return enqueue(async () => {
+        if (!draft) return;
+        try {
+          draft = await call("/setup/draft/overrides", "POST", { revision: draft.revision, ops: ops });
+          loadSeq++;   // an older GET still in flight must not overwrite this newer draft
+          setStatus(okMsg || "Change saved to the draft.");
+          render();
+          loadAudit();
+        } catch (e) { fail(e, "Couldn't save the change"); render(); }
+      });
+    }
+
+    $("scan").onclick = (ev) => guarded("scan", ev.currentTarget, async () => {
+      setStatus("Scanning your CRM…");
+      try { await call("/setup/scan", "POST"); await loadDraft(true); setStatus("Scan finished. Review the draft below."); loadAudit(); }
+      catch (e) { fail(e, "Scan failed"); }
     });
-    document.getElementById("scan").onclick = () => call("/setup/scan", "POST").then(show)
-      .catch((e) => document.getElementById("result").innerHTML = `<p class="error">${esc(e.message)}</p>`);
-    document.getElementById("approve").onclick = () => call("/setup/approve", "POST").then(show);
+    $("reload").onclick = (ev) => guarded("reload", ev.currentTarget, () => loadDraft());
+
+    $("draft").addEventListener("change", (ev) => {
+      const t = ev.target, act = t.dataset && t.dataset.act;
+      if (!act) return;
+      if (act === "toggle") return mutate([{ op: t.checked ? "ENABLE_SOURCE" : "DISABLE_SOURCE", sourceId: t.dataset.source }]);
+      if (act === "setfield") { mutate([{ op: "SET_FIELD", sourceId: t.dataset.source, role: t.dataset.role, field: t.value }]); return; }   // "" = Not mapped
+      if (act === "label") { const label = t.value.trim(); if (label) mutate([{ op: "SET_LABEL", sourceId: t.dataset.source, label: label }]); return; }
+      if (act === "custfield") { mutate([{ op: "SET_CUSTOMER_FIELD", role: t.dataset.role, field: t.value }]); return; }   // "" = Not mapped
+      if (act === "custmodule") {
+        if (t.value) mutate([{ op: "SET_CUSTOMER_MODULE", module: t.value }], "Customer module changed. The customer fields are cleared: map them again.");
+        return;
+      }
+      if (act === "addform") {
+        addForm[t.dataset.key] = t.value;
+        if (t.dataset.key === "kind" || t.dataset.key === "target") { addForm.f1 = ""; addForm.f2 = ""; if (t.dataset.key === "kind") addForm.target = ""; }
+        render();
+      }
+    });
+    $("draft").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-act]");
+      if (!btn) return;
+      const act = btn.dataset.act;
+      if (act === "rmmask") return guarded("mask", btn, () => mutate([{ op: "REMOVE_MASK", field: btn.dataset.field }], "Field is no longer hidden."));
+      if (act === "addmask") {
+        const v = $("maskAdd").value;
+        if (!v) return setStatus("Choose a field to hide first.", true);
+        return guarded("mask", btn, () => mutate([{ op: "ADD_MASK", field: v }], "Field will be hidden."));
+      }
+      if (act === "addmodule") return guarded("addmodule", btn, async () => {
+        const parts = addForm.target.split("|");
+        if (parts.length !== 2 || !addForm.label.trim() || !addForm.f1 || !addForm.f2) return setStatus("Choose a module, a label and both fields first.", true);
+        const isH = addForm.kind === "HOLDING";
+        const op = isH
+          ? { op: "ADD_HOLDING", module: parts[0], relatedList: parts[1], label: addForm.label.trim(), fields: { nameField: addForm.f1, valueField: addForm.f2 } }
+          : { op: "ADD_TIMELINE", module: parts[0], relatedList: parts[1], channel: addForm.label.trim(), fields: { timeField: addForm.f1, summaryField: addForm.f2 } };
+        await mutate([op], "Module added to the draft.");
+        addForm = { kind: addForm.kind, target: "", label: "", f1: "", f2: "" };
+        render();
+      });
+      if (act === "validate") return guarded("validate", btn, async () => {
+        try { await queue; if (!draft) return; draft.validation = await call("/setup/draft/validate", "POST"); setStatus(draft.validation.ok ? "The draft is valid." : "The draft has errors. See Validation."); render(); }
+        catch (e) { fail(e, "Validation failed"); }
+      });
+      if (act === "publish") return guarded("publish", btn, async () => {
+        await queue;   // let queued edits land first so the revision is current
+        if (!draft) return;
+        const note = ($("note") && $("note").value || "").trim();
+        try {
+          const r = await call("/setup/draft/publish", "POST", { revision: draft.revision, note: note });
+          setStatus(`Published as version ${r && r.version}.`);
+          await Promise.all([loadDraft(true), refreshSide()]);
+        } catch (e) {
+          if (e.status === 422 && e.problem && e.problem.validation) { draft.validation = e.problem.validation; render(); }
+          fail(e, "Couldn't publish");
+        }
+      });
+      if (act === "discard") return guarded("discard", btn, async () => {
+        try { await queue; await call("/setup/draft/discard", "POST"); loadSeq++; draft = null; render(); setStatus("Draft discarded. Scan again to start a new one."); loadAudit(); }
+        catch (e) { fail(e, "Couldn't discard the draft"); }
+      });
+    });
+
+    $("versions").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-act=activate]");
+      if (!btn) return;
+      guarded("activate", btn, async () => {
+        try {
+          const r = await call(`/setup/versions/${encodeURIComponent(btn.dataset.version)}/activate`, "POST");
+          setStatus(`Version ${r && r.version} is now live.`);
+          await Promise.all([refreshSide(), loadDraft(true)]);
+        } catch (e) { fail(e, `Couldn't activate version ${btn.dataset.version}`); }
+      });
+    });
+
+    // Preview: the same <customer-360> renderer. Its request hook is answered from the draft: the layout comes
+    // from the draft pack and the data from POST /setup/draft/preview. Nothing is published.
+    $("previewForm").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      const id = $("previewId").value.trim();
+      const msg = $("previewMsg");
+      if (!/^\d{1,25}$/.test(id)) { msg.textContent = "Enter the numeric record id of a customer."; return; }
+      if (!draft || !draft.pack || !draft.pack.layout) { msg.textContent = "There is no draft layout to preview."; return; }
+      msg.textContent = "";
+      const el = $("previewEl");
+      el.request = function (url) {
+        if (/\/ui-config$/.test(url)) return Promise.resolve(draft.pack.layout);
+        return call("/setup/draft/preview", "POST", { customerId: id });
+      };
+      el.setAttribute("api-base", API);
+      el.setAttribute("tenant", String(tenant));
+      if (el.getAttribute("customer-id") === id) el.load(); else el.setAttribute("customer-id", id);
+    });
+
+    ZOHO.embeddedApp.on("PageLoad", async function () {
+      try {
+        const org = await ZOHO.CRM.CONFIG.getOrgInfo();
+        const info = org && org.org && org.org[0];
+        tenant = info && info.id != null ? String(info.id) : "";
+      } catch (e) { tenant = ""; }
+      if (!tenant) { setStatus("Couldn't read the CRM org id from Zoho. Reload the page.", true); $("scan").disabled = true; $("reload").disabled = true; return; }
+      await Promise.all([loadDraft(), refreshSide()]);
+    });
     ZOHO.embeddedApp.init();
   </script>
 </body>

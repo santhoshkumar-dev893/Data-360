@@ -41,7 +41,7 @@ Needs Java 21 and Maven.
 
 ```
 cd backend
-mvn test            # 8 tests, no Zoho access needed
+mvn test            # no Zoho access needed
 mvn package         # target/customer-360-api.jar
 ```
 
@@ -76,6 +76,51 @@ Your Catalyst org is on the India DC and already has a Development project, **Pr
 
 Notes: the app reads `X_ZOHO_CATALYST_LISTEN_PORT` (set by AppSail) and starts in about 4 seconds, inside AppSail's 10-second limit.
 `catalyst_auth` stays `false` because the API is called from the CRM widget, not by Catalyst-authenticated users.
+
+## Setup API (admin only)
+All routes are under `/api/v1/tenants/{org}`, need a Zoho sign-in from a CRM administrator of that org, and
+return errors as ProblemDetail JSON. Configuration is versioned: a scan makes a **draft**, an admin adds typed
+**overrides**, and **publish** turns the draft into an immutable **version** that goes live. The live pack is
+never touched by a scan, an override or a discard.
+
+| Route | What it does |
+|---|---|
+| `POST /setup/scan` | Scan the org (one per minute). Returns the generated DomainPack and stores it as the draft, plus a schema snapshot. Overrides already made are kept. |
+| `GET /setup/draft` | `{revision, domain, confidence, pack, overrides, schema, validation, sources, maskFloor, liveVersion}`. `pack` is the effective draft (generated + overrides). `schema` holds `modules`, `customerRelatedLists` and `customerCandidates`. `sources` includes disabled ones. 409 when there is no draft. |
+| `PATCH` or `POST /setup/draft/overrides` | Body `{revision, ops:[...]}`. The ops are appended to the draft's override list and the new draft is returned. 409 if `revision` is stale; 400 for an unknown op or source. |
+| `POST /setup/draft/validate` | `{ok, errors:[{where,message}], warnings:[...]}` |
+| `POST /setup/draft/publish` | Body `{revision, note}`. 200 `{version, publishedAt, publishedBy}`; 422 with the validation list in the `validation` property if invalid; 409 if stale. |
+| `DELETE` or `POST /setup/draft/discard` | 204. Drops the draft only. |
+| `GET /setup/versions` | Published versions, newest first, with `active`. |
+| `POST /setup/versions/{v}/activate` | Rollback or roll forward. 422 if the version fails today's checks or would loosen the live masks; 404 for an unknown version. |
+| `GET /setup/audit?limit=50` | Newest first: `{at, actor, action, detail}` with action `SCAN`, `OVERRIDE`, `PUBLISH`, `ACTIVATE` or `DISCARD`. |
+| `GET /setup/pack`, `POST /setup/approve` | Legacy. `approve` validates, then publishes (its masks are still the union of the draft's and the edit's). |
+
+`GET /ui-config` also returns `configVersion`, the live version number.
+
+Override ops: `DISABLE_SOURCE`, `ENABLE_SOURCE`, `SET_FIELD` (role `nameField|valueField|statusField|typeField|refField|timeField|summaryField|kindField`),
+`SET_LABEL`, `SET_CUSTOMER_FIELD` (role `displayName|organisation|segment|email|phone`), `SET_CUSTOMER_MODULE`
+(clears the customer fields so they are picked again), `ADD_HOLDING`, `ADD_TIMELINE`, `ADD_MASK`, `REMOVE_MASK`.
+A source id is `module|relatedList` (the related list may be `lookup:<Field>`). An override whose target is gone
+after a re-scan is kept and shown as a warning.
+
+Validation rules: every module and field exists in the latest scan; the value field is currency, number or a
+numeric formula; the time field is a date or datetime; related list paths exist; the customer module has a
+display name field. **Mask floor:** the generated draft's masked fields plus the email and phone fields of the
+customer and holding modules (typed email or phone, masked in Zoho, or named like an account number, policy number,
+card number and the like, also for modules the admin adds). No override, rollback or legacy approve can remove one,
+and a floor field can only be used as a `refField`. A `REMOVE_MASK` on a floor field is reported as an error and
+the field stays masked in the effective draft and in the preview. **Published masks can only tighten in this
+release:** publish, rollback and legacy approve all treat the live version's masks as part of the floor, so a draft
+that drops one cannot be published (a confirmed loosening flow is a later increment). A number cannot be masked,
+so masking a holding's value field is a validation error.
+
+Publishing records the draft revision on HEAD in the same compare-and-set that moves HEAD, so one draft revision
+cannot go live twice, even with two publishers at once (the second gets 409).
+
+Storage: `ConfigStore` (in memory now, Catalyst NoSQL next) keeps versions create-only, moves a HEAD pointer by
+compare-and-set on its revision (publish = write the version, then set HEAD), and appends audit entries under
+unique time + uuid keys.
 
 ## Widget
 1. `npm i -g zoho-extension-toolkit`, then `zet init` (Zoho CRM) and copy `widget/app/*` into the generated `app/` folder.
